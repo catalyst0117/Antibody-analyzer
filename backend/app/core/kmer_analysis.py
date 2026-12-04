@@ -204,33 +204,60 @@ def split_input_by_group(
     return output_pos, output_neg
 
 
+def _encode_kmers(kmers: Sequence[str]) -> np.ndarray:
+    """Return k-mers as a 2-D array of ASCII codes, NUL-padded to equal width."""
+    encoded = np.array(kmers, dtype=bytes)
+    return encoded.view(np.uint8).reshape(len(encoded), -1)
+
+
 def apply_chi_square_filter(
     raw_counts: Dict[str, int],
     universe: Iterable[str],
     total_count: int,
     aa_background: Dict[str, float] = AA_BACKGROUND,
     threshold: float = CHI_SQUARE_THRESHOLD,
+    encoded_universe: np.ndarray | None = None,
 ) -> Tuple[Dict[str, int], set[str]]:
     """Apply per-patient chi-square calculation.
 
     Every universe row is evaluated. Passing zero rows are included in
     ``passed_kmers`` but sparse output omits zeros (matrix restores them).
+    Pass ``encoded_universe`` from ``_encode_kmers`` to reuse it across patients.
     """
     filtered_raw: Dict[str, int] = {}
     passed_kmers: set[str] = set()
-    if total_count <= 0:
+    universe = tuple(universe)
+    if total_count <= 0 or not universe:
         return filtered_raw, passed_kmers
+    if encoded_universe is None:
+        encoded_universe = _encode_kmers(universe)
 
-    for kmer in universe:
-        observed = raw_counts.get(kmer, 0)
-        expected = calculate_expected_frequency(kmer, total_count, aa_background)
-        if expected <= 0:
-            continue
+    # Same arithmetic as calculate_expected_frequency, one residue column at a
+    # time: X wildcards and padding multiply by 1, unknown residues by 0.
+    residue_frequency = np.zeros(256)
+    for amino_acid, frequency in aa_background.items():
+        if len(amino_acid) == 1 and amino_acid.isascii():
+            residue_frequency[ord(amino_acid)] = frequency
+    residue_frequency[ord("X")] = 1.0
+    residue_frequency[0] = 1.0
+
+    expected = np.full(len(universe), float(total_count))
+    for residues in encoded_universe.T:
+        expected *= residue_frequency[residues]
+
+    observed = np.fromiter(
+        (raw_counts.get(kmer, 0) for kmer in universe),
+        dtype=float,
+        count=len(universe),
+    )
+    with np.errstate(divide="ignore", invalid="ignore"):
         chi_square = (observed - expected) ** 2 / expected
-        if chi_square > threshold:
-            passed_kmers.add(kmer)
-            if observed:
-                filtered_raw[kmer] = observed
+    passed = (expected > 0) & (chi_square > threshold)
+
+    passed_kmers.update(universe[index] for index in np.flatnonzero(passed).tolist())
+    for index in np.flatnonzero(passed & (observed != 0)).tolist():
+        kmer = universe[index]
+        filtered_raw[kmer] = raw_counts[kmer]
     return filtered_raw, passed_kmers
 
 
@@ -320,6 +347,7 @@ def tile_patient_file(
         alphabet=alphabet,
         max_combinations=max_combinations,
     )
+    encoded_universe = _encode_kmers(universe)
     raw_filtered_counts: Dict[str, Dict[str, int]] = {}
     active_patients: list[str] = []
     totals: Dict[str, int] = {}
@@ -338,6 +366,7 @@ def tile_patient_file(
             total,
             aa_background=aa_background,
             threshold=chi_square_threshold,
+            encoded_universe=encoded_universe,
         )
         raw_filtered_counts[patient] = filtered_raw
         totals[patient] = total
@@ -454,6 +483,32 @@ cutoffEl.addEventListener('input',draw);document.getElementById('reset').addEven
     output_path.write_text(html, encoding="utf-8")
 
 
+def _mannwhitney_p_values(positive_values: np.ndarray, negative_values: np.ndarray) -> np.ndarray:
+    """Two-sided Mann-Whitney p-value for each row, using scipy's per-row 'auto' method.
+
+    A batched ``mannwhitneyu`` call picks one method for all rows (asymptotic if
+    any row has ties). Testing rows one at a time instead uses the exact test
+    for tie-free rows when either cohort has 8 or fewer patients, so split the
+    rows the same way to keep those p-values unchanged.
+    """
+    if positive_values.shape[1] > 8 and negative_values.shape[1] > 8:
+        return mannwhitneyu(positive_values, negative_values, axis=1, alternative="two-sided").pvalue
+
+    combined = np.sort(np.concatenate([positive_values, negative_values], axis=1), axis=1)
+    has_ties = (np.diff(combined, axis=1) == 0).any(axis=1)
+    p_values = np.empty(len(combined))
+    for method, rows in (("asymptotic", has_ties), ("exact", ~has_ties)):
+        if rows.any():
+            p_values[rows] = mannwhitneyu(
+                positive_values[rows],
+                negative_values[rows],
+                axis=1,
+                alternative="two-sided",
+                method=method,
+            ).pvalue
+    return p_values
+
+
 def run_mannwhitney(
     positive: CohortTilingResult,
     negative: CohortTilingResult,
@@ -498,28 +553,18 @@ def run_mannwhitney(
         for patient in negative_patients:
             negative_matrix[patient] /= negative.totals[patient]
 
-    p_values = []
-    mean_rank_differences = []
+    # One row per k-mer, one column per patient.
+    positive_values = positive_matrix.to_numpy()
+    negative_values = negative_matrix.to_numpy()
+    positive_count = positive_values.shape[1]
 
-    for index, kmer in enumerate(tqdm(tested_kmers, desc="Running Mann-Whitney U tests"), start=1):
-        positive_values = positive_matrix.loc[kmer].to_numpy()
-        negative_values = negative_matrix.loc[kmer].to_numpy()
+    ranks = rankdata(np.concatenate([positive_values, negative_values], axis=1), axis=1)
+    mean_rank_differences = ranks[:, :positive_count].mean(axis=1) - ranks[:, positive_count:].mean(axis=1)
+    p_values = _mannwhitney_p_values(positive_values, negative_values)
 
-        combined = np.concatenate([positive_values, negative_values])
-        ranks = rankdata(combined)
-        mean_rank_diff = float(ranks[: len(positive_values)].mean() - ranks[len(positive_values) :].mean())
-
-        try:
-            _, p_value = mannwhitneyu(positive_values, negative_values, alternative="two-sided")
-        except ValueError:
-            p_value = 1.0
-
-        p_values.append(p_value)
-        mean_rank_differences.append(mean_rank_diff)
-
+    if progress_callback:
         total = len(tested_kmers)
-        if progress_callback and (index == total or index % max(1, total // 20) == 0):
-            progress_callback(60 + int((index / total) * 30), f"Running Mann-Whitney tests ({index}/{total})")
+        progress_callback(90, f"Running Mann-Whitney tests ({total}/{total})")
 
     fdr = multipletests(p_values, method="fdr_tsbky")[1]
 
