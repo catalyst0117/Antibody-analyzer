@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import List
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response
 
 from app.core.fastq_processing import FastqProcessor
@@ -171,8 +172,10 @@ async def process_fastq(
             bg_path.write_bytes(await upload.read())
             background_paths.append(bg_path)
 
+        # Run CPU-bound work off the event loop so other requests keep being served.
         processor = FastqProcessor(workdir=tmp_path / "outputs")
-        result = processor.process(
+        result = await run_in_threadpool(
+            processor.process,
             saved_files,
             background_files=background_paths,
             output_name=output_name,
@@ -194,7 +197,8 @@ async def process_fastq(
             files_to_archive.append(result.background_dump)
         files_to_archive.extend(result.filtered_outputs.values())
 
-        result_id = store.create_result(
+        result_id = await run_in_threadpool(
+            store.create_result,
             summary={
                 "type": "fastq",
                 "samples": [summary.dict() for summary in summary_payload],
@@ -336,7 +340,9 @@ async def module3_map(
             negative_path.write_bytes(await negative_file.read())
             fasta_path.write_bytes(await proteome_fasta.read())
 
-            result = run_module3_mapping(
+            # Run CPU-bound work off the event loop so other requests keep being served.
+            result = await run_in_threadpool(
+                run_module3_mapping,
                 positive_file=positive_path,
                 negative_file=negative_path,
                 fasta_file=fasta_path,
@@ -356,7 +362,8 @@ async def module3_map(
                 result.negative_manhattan_file,
                 result.run_summary_file,
             ]
-            result_id = store.create_result(
+            result_id = await run_in_threadpool(
+                store.create_result,
                 summary={
                     "type": "proteome_mapping",
                     "output_folder_name": result.output_folder_name,
