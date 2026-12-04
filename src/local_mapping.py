@@ -115,7 +115,6 @@ def map_local_kmers(
         )
 
     k = next(iter(kept_lengths))
-    db.ensure_k(k)
 
     wildcard_count = sum(1 for x in data if "X" in x)
     print(f"Loaded {total_count} kmers, kept {kept_count} with q ≤ {q_cutoff}")
@@ -124,14 +123,10 @@ def map_local_kmers(
     if wildcards:
         print(f"Wildcard mode ON: {wildcard_count} pattern(s) contain X")
 
+    hits_by_kmer = db.find_kmers(data, k, wildcards=wildcards)
     protein_hits = defaultdict(list)
     for kmer, qv in tqdm(data.items(), desc=f"Mapping {k}-mers"):
-        if wildcards and "X" in kmer:
-            hits = db.search_pattern(kmer, k)
-        else:
-            hits = db.search_kmer(kmer, k)
-
-        for pid, pos in hits:
+        for pid, pos in hits_by_kmer[kmer]:
             protein_hits[pid].append((kmer, pos, qv))
 
     rows = []
