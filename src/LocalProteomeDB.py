@@ -166,6 +166,50 @@ class LocalProteomeDB:
                 search_from = found + 1
         return hits
 
+    def find_kmers(self, kmers, k: int, wildcards: bool = False):
+        """
+        Return {kmer: [(protein_id, pos), ...]} for many k-mers at once.
+
+        Gives the same hits, in the same order, as search_kmer (and
+        search_pattern for X-containing k-mers when wildcards=True), but only
+        records windows that match a requested k-mer instead of indexing every
+        k-mer in the proteome. Makes one pass per wildcard layout.
+        """
+        if not isinstance(k, int) or k <= 0:
+            raise ValueError(f"k must be a positive integer, got {k!r}")
+
+        # layout (X positions) -> {k-mer with X positions removed: hit list}
+        wanted_by_layout = defaultdict(dict)
+        results = {}
+        for kmer in kmers:
+            pattern = str(kmer).strip().upper()
+            if len(pattern) != k:
+                results[kmer] = []
+                continue
+            layout = tuple(i for i, ch in enumerate(pattern) if ch == "X") if wildcards else ()
+            key = "".join(ch for i, ch in enumerate(pattern) if i not in layout)
+            results[kmer] = wanted_by_layout[layout].setdefault(key, [])
+
+        for layout, wanted in wanted_by_layout.items():
+            segments = []
+            start = 0
+            for position in (*layout, k):
+                if position > start:
+                    segments.append((start, position))
+                start = position + 1
+
+            for pid, seq in tqdm(self.sequences.items(), desc=f"Scanning {k}-mers"):
+                for i in range(len(seq) - k + 1):
+                    if len(segments) == 1:
+                        a, b = segments[0]
+                        key = seq[i + a:i + b]
+                    else:
+                        key = "".join(seq[i + a:i + b] for a, b in segments)
+                    hits = wanted.get(key)
+                    if hits is not None:
+                        hits.append((pid, i))
+        return results
+
     def search_kmer(self, kmer: str, k: int | None = None):
         kmer = str(kmer).strip().upper()
         if not kmer:
